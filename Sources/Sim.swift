@@ -21,6 +21,7 @@ final class Surface {
     var x: Float, top: Float
     var h: [Float]
     var visible: [Bool]
+    var loose: [Float]   // 1 just disturbed … 0 settled and bonded; loose snow slumps to a gentler slope
     var cap: [Float] = []
     var headroom: Float = 1000
     // Motion, for shedding and shake detection
@@ -34,6 +35,7 @@ final class Surface {
         self.id = id; self.kind = kind; self.x = x; self.top = top
         let n = max(1, Int(width / DX))
         h = Array(repeating: 0, count: n); visible = Array(repeating: true, count: n)
+        loose = Array(repeating: 0, count: n)
     }
     var n: Int { h.count }
     var width: Float { Float(h.count) * DX }
@@ -220,6 +222,7 @@ final class Sim {
             }
         }
         s.h = nh; s.x = x
+        s.loose = Array(repeating: 0, count: n)
         s.visible = Array(repeating: true, count: n)
         s.rebuildCaps(depth: depth)
     }
@@ -292,16 +295,36 @@ final class Sim {
         let flick = clampf((speed - 250) / 1300, 0.04, 0.9)   // slow pushes pile up; quick flicks throw powder
         emit(vol * flick, x: cx, y: min(cy, s.top - 2), vx: vx * 0.38, vy: min(0, vy * 0.38) - 25 - speed * 0.07,
              spread: 30 + speed * 0.09, grain: 4, ignore: 0)
-        // The rest is shoved into a bank ahead of the cursor, or to both sides when pressing down.
+        // The rest is pushed into a broad mound ahead of the cursor, or to both sides when pressing down.
+        // As the mound grows, more of it slips around the cursor or over the front of the edge.
         let rest = vol * (1 - flick), sideways = abs(vx) > abs(vy) * 0.4
+        for i in max(0, a - 12)...min(s.n - 1, b + 12) { s.loose[i] = 1 }
         let sides: [Float] = sideways ? [vx > 0 ? 1 : -1] : [-1, 1]
         for side in sides {
-            for j in 0..<6 {
-                let px = cx + side * (R + 1 + Float(j) * DX), share = rest / Float(sides.count * 6)
-                let i = Int(((px - s.x) / DX).rounded(.down))
-                if i >= 0, i < s.n, s.visible[i] { s.h[i] += share / DX }
-                else { emit(share, x: px, y: s.top - 3, vx: side * 50, vy: -10, spread: 20, grain: 6, ignore: s.kind == .floor ? 0 : s.id) }
-            }
+            let share = rest / Float(sides.count)
+            let front = cx + side * (R + 12)
+            let height = s.h[min(max(0, Int((front - s.x) / DX)), s.n - 1)]
+            let full = smooth(14, 30, height)
+            mound(s, share * (1 - 0.85 * full), center: cx + side * (R + 16), reach: 26, side: side)
+            mound(s, share * 0.25 * full, center: cx - side * (R + 10), reach: 24, side: -side)
+            emit(share * 0.60 * full, x: front + rnd(-12, 12), y: s.top - height * rnd(0.4, 0.9), vx: side * min(speed, 300) * 0.3, vy: 5,
+                 spread: 22, grain: 9, ignore: s.kind == .floor ? 0 : s.id)
+        }
+    }
+
+    /// Lays snow down as a smooth, rounded hump. What falls past the end of the edge drops off it.
+    private func mound(_ s: Surface, _ volume: Float, center: Float, reach: Float, side: Float) {
+        guard volume > 0 else { return }
+        let k = Int(reach / DX), mid = Int(((center - s.x) / DX).rounded(.down))
+        var total: Float = 0
+        for j in -k...k { total += 1 + cos(Float(j) / Float(k + 1) * .pi) }
+        var lost: Float = 0
+        for j in -k...k {
+            let v = volume * (1 + cos(Float(j) / Float(k + 1) * .pi)) / total, i = mid + j
+            if i >= 0, i < s.n { s.h[i] += v / DX; s.loose[i] = 1 } else { lost += v }
+        }
+        if s.kind != .floor {
+            emit(lost, x: side > 0 ? s.x + s.width + 2 : s.x - 2, y: s.top - 2, vx: side * 45, vy: -8, spread: 18, grain: 6, ignore: s.id)
         }
     }
 
@@ -359,19 +382,22 @@ final class Sim {
     private func settle(_ s: Surface, dt: Float) {
         let n = s.n
         guard n > 2 else { return }
-        let steep = 1.15 * DX
-        for pass in 0..<2 {
+        // Bonded snow holds about 42 degrees; freshly disturbed snow flows until it's nearer 27.
+        for pass in 0..<10 {
             let forward = (frame + pass) % 2 == 0
             for q in 0..<(n - 1) {
                 let i = forward ? q : n - 2 - q
                 let d = s.h[i + 1] - s.h[i]
-                if d > steep { let m = (d - steep) * 0.3; s.h[i + 1] -= m; s.h[i] += m }
-                else if d < -steep { let m = (-d - steep) * 0.3; s.h[i] -= m; s.h[i + 1] += m }
+                let steep = (0.9 - 0.4 * max(s.loose[i], s.loose[i + 1])) * DX
+                if d > steep { let m = (d - steep) * 0.4; s.h[i + 1] -= m; s.h[i] += m }
+                else if d < -steep { let m = (-d - steep) * 0.4; s.h[i] -= m; s.h[i + 1] += m }
             }
         }
-        for i in 1..<(n - 1) {   // round off lone spikes
+        let calm = exp(-dt * 0.9)
+        for i in 0..<n { s.loose[i] = s.loose[i] < 0.02 ? 0 : s.loose[i] * calm }
+        for i in 1..<(n - 1) {   // round off lone spikes, and the crests of loose snow
             let l = s.h[i - 1] + s.h[i + 1] - 2 * s.h[i]
-            if abs(l) > 0.7 { s.h[i] += l * 0.12; s.h[i - 1] -= l * 0.06; s.h[i + 1] -= l * 0.06 }
+            if abs(l) > 0.7 - 0.6 * s.loose[i] { s.h[i] += l * 0.12; s.h[i - 1] -= l * 0.06; s.h[i + 1] -= l * 0.06 }
         }
         for i in 0..<n where s.h[i] < 0 { s.h[i] = 0 }
         if s.kind != .floor {   // too deep at an edge: it slides off

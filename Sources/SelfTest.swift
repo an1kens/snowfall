@@ -2,10 +2,51 @@ import AppKit
 
 /// Offscreen checks: `Snowfall --selftest <folder>` runs a made-up desktop, verifies behaviour and saves pictures.
 enum SelfTest {
+    /// Pushes a deep drift at a few speeds and reports the heap it makes: how tall, how steep, what's left over.
+    static func heaps(_ dir: String, _ renderer: Renderer) -> [(speed: Float, peak: Float, slope: Float, rest: Float, kept: Float)] {
+        var out: [(speed: Float, peak: Float, slope: Float, rest: Float, kept: Float)] = []
+        for speed: Float in [60, 150, 350] {
+            let sim = Sim(screen: Rect(x: 0, y: 0, w: 700, h: 260), menuBar: 0)
+            sim.density = 0
+            var now = 50.0, serial = 0
+            let win = WinInfo(id: 7, rect: CGRect(x: 60, y: 120, width: 580, height: 130), collects: true)
+            func tick() {
+                now += 1.0 / 60; serial += 1
+                sim.sync(DesktopSnapshot(windows: [win], dock: nil, time: now, serial: serial)); sim.step(dt: 1.0 / 60, now: now)
+            }
+            tick()
+            let s = sim.surfaces.first { $0.id == 7 }!
+            for i in 0..<s.n { s.h[i] = s.cap[i] * 0.95 }
+            for _ in 0..<60 { tick() }
+            func total() -> Float { sim.surfaces.reduce(0) { $0 + $1.volume } + sim.powder.reduce(0) { $0 + $1.vol } }
+            let start = total()
+            var x: Float = 130, peak: Float = 0, slope: Float = 0, f = 0
+            sim.moveCursor(to: (x, 112), dt: 1)
+            while x < 430 {
+                x += speed / 60; f += 1
+                sim.moveCursor(to: (x, 112), dt: 1.0 / 60); tick()
+                peak = max(peak, s.h.max()!)
+                // Snow may lean on the cursor itself, so look either side of it.
+                for i in 12..<(s.n - 12) where abs(s.x + Float(i) * DX - x) > 20 { slope = max(slope, abs(s.h[i + 1] - s.h[i]) / DX) }
+            }
+            if let i = renderer.image(sim, scale: 3) { savePNG(i, dir + "/heap-\(Int(speed)).png") }
+            let kept = total() / start
+            for _ in 0..<60 { tick() }   // let go
+            var rest: Float = 0
+            for i in 12..<(s.n - 12) { rest = max(rest, abs(s.h[i + 1] - s.h[i]) / DX) }
+            out.append((speed, peak, slope, rest, kept))
+        }
+        return out
+    }
+
     static func run(_ dir: String) -> Never {
         var failed = 0
         func check(_ name: String, _ ok: Bool, _ detail: String = "") { print(ok ? "pass" : "FAIL", name, detail); if !ok { failed += 1 } }
         let renderer = try! Renderer()
+        for h in heaps(dir, renderer) {
+            check("pushed at \(Int(h.speed)) pt/s, the heap stays low and rounded", h.peak < 36 && h.slope < 1.2 && h.rest < 1 && h.kept > 0.9,
+                  String(format: "peak %.0f pt, steepest %.0f°, %.0f° after letting go, snow kept %.0f%%", h.peak, atan(h.slope) * 180 / .pi, atan(h.rest) * 180 / .pi, h.kept * 100))
+        }
         let sim = Sim(screen: Rect(x: 0, y: 0, w: 1470, h: 956), menuBar: 33)
         sim.density = 520
         var now = 100.0, serial = 0
