@@ -39,6 +39,39 @@ enum SelfTest {
         return out
     }
 
+    /// A full-size window over everything, then drifts in wind.
+    static func windAndLips(_ dir: String, _ renderer: Renderer, _ check: (String, Bool, String) -> Void) {
+        for (name, base) in [("still", Float(0)), ("breeze", 18), ("gusty", 70)] {
+            let sim = Sim(screen: Rect(x: 0, y: 0, w: 1000, h: 420), menuBar: 33)
+            sim.density = 520; sim.windBase = base
+            var now = 100.0, serial = 0
+            let wins = [WinInfo(id: 21, rect: CGRect(x: 520, y: 33, width: 480, height: 320), collects: true),
+                        WinInfo(id: 22, rect: CGRect(x: 500, y: 33, width: 500, height: 300), collects: true),
+                        WinInfo(id: 23, rect: CGRect(x: 40, y: 150, width: 420, height: 160), collects: true)]
+            let dock = CGRect(x: 300, y: 372, width: 400, height: 48)
+            for _ in 0..<(180 * 60) {
+                now += 1.0 / 60; serial += 1
+                sim.sync(DesktopSnapshot(windows: wins, dock: dock, time: now, serial: serial)); sim.step(dt: 1.0 / 60, now: now)
+            }
+            func surf(_ id: UInt32) -> Surface { sim.surfaces.first { $0.id == id }! }
+            if let i = renderer.image(sim) { savePNG(i, dir + "/wind-\(name).png") }
+            // Share of the window's snow on its downwind half: 50% means no drifting.
+            let s = surf(23), downwind = s.h[(s.n / 2)...].reduce(0, +) / s.h.reduce(0, +)
+            let detail = String(format: "%.0f%% downwind", downwind * 100)
+            if base == 0 { check("still: drifts stay even", abs(downwind - 0.5) < 0.06, detail) }
+            if base == 18 { check("breeze: drifts lean downwind", downwind > 0.52, detail) }
+            if base == 70 { check("gusty: snow piles up downwind", downwind > 0.6, detail) }
+            check("\(name): snow remains and is sane", s.volume > 1200 && surf(2).volume > 300 && sim.surfaces.allSatisfy { $0.h.allSatisfy { $0.isFinite && $0 >= 0 && $0 < 70 } }, "")
+            if base == 0 {
+                check("only the front full-size window shows a lip", surf(21).volume > 500 && surf(22).visible.filter { $0 }.count <= 11, "\(surf(22).visible.filter { $0 }.count)")
+                let v = surf(21).volume
+                sim.moveCursor(to: (700, 36), dt: 1)
+                for k in 1...40 { sim.moveCursor(to: (700 + Float(k) * 3, 36), dt: 1.0 / 60); now += 1.0 / 60; sim.step(dt: 1.0 / 60, now: now) }
+                check("the cursor knocks a lip off", surf(21).volume < v * 0.85 && sim.powder.count > 10, "\(v) -> \(surf(21).volume)")
+            }
+        }
+    }
+
     static func run(_ dir: String) -> Never {
         var failed = 0
         func check(_ name: String, _ ok: Bool, _ detail: String = "") { print(ok ? "pass" : "FAIL", name, detail); if !ok { failed += 1 } }
@@ -47,6 +80,7 @@ enum SelfTest {
             check("pushed at \(Int(h.speed)) pt/s, the heap stays low and rounded", h.peak < 36 && h.slope < 1.2 && h.rest < 1 && h.kept > 0.9,
                   String(format: "peak %.0f pt, steepest %.0f°, %.0f° after letting go, snow kept %.0f%%", h.peak, atan(h.slope) * 180 / .pi, atan(h.rest) * 180 / .pi, h.kept * 100))
         }
+        windAndLips(dir, renderer, check)
         let sim = Sim(screen: Rect(x: 0, y: 0, w: 1470, h: 956), menuBar: 33)
         sim.density = 520
         var now = 100.0, serial = 0
@@ -87,7 +121,8 @@ enum SelfTest {
         // The windows above shelter most of this Dock.
         check("snow rests on the Dock", surf(2)!.volume > 300, "\(surf(2)!.volume)")
         check("snow rests on the floor", surf(1)!.volume > 1500, "\(surf(1)!.volume)")
-        check("none on a window under the menu bar", surf(13)!.volume < 1, "\(surf(13)!.volume)")
+        let lip = surf(13)!
+        check("a thin lip hangs on a window under the menu bar", lip.draped && lip.volume > 500 && lip.h.max()! < 13, "\(lip.volume), deepest \(lip.h.max()!)")
         let hidden = surf(12)!   // window 11 is in front, but starts lower, so 12's top is fully visible
         check("a window in front doesn't hide a higher edge", hidden.visible.allSatisfy { $0 })
         check("no impossible depths", sim.surfaces.allSatisfy { $0.h.allSatisfy { $0.isFinite && $0 >= 0 && $0 < 80 } })

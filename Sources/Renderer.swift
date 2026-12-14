@@ -39,13 +39,13 @@ fragment float4 flakeF(FlakeOut in [[stage_in]], constant Uniforms& u [[buffer(1
     return float4(float3(0.86, 0.905, 0.97) * a + float3(0.36, 0.45, 0.60) * s, a + s);
 }
 
-struct DriftIn { float2 pos; float d; float h; float slope; float u; };
-struct DriftOut { float4 pos [[position]]; float d; float h; float slope; float u; };
+struct DriftIn { float2 pos; float d; float h; float slope; float u; float drape; };
+struct DriftOut { float4 pos [[position]]; float d; float h; float slope; float u; float drape; };
 
 vertex DriftOut driftV(uint v [[vertex_id]], const device DriftIn* p [[buffer(0)]], constant Uniforms& u [[buffer(1)]]) {
     DriftOut o;
     o.pos = toClip(p[v].pos, u);
-    o.d = p[v].d; o.h = p[v].h; o.slope = p[v].slope; o.u = p[v].u;
+    o.d = p[v].d; o.h = p[v].h; o.slope = p[v].slope; o.u = p[v].u; o.drape = p[v].drape;
     return o;
 }
 
@@ -66,6 +66,10 @@ fragment float4 driftF(DriftOut in [[stage_in]]) {
     float shade = smoothstep(1.0, 24.0, d + lump * 7) * 0.75;
     shade += (1 - smoothstep(0.0, 3.5, up)) * 0.28;          // contact shadow where snow meets the edge
     shade += clamp(in.slope * 0.22, -0.10, 0.30) * exp(-max(d, 0.0) / 9); // low light from the left
+    if (in.drape > 0.5) {                                    // a hanging lip: bright on top, shadowed along its underside
+        halo *= 1.7;
+        shade = (1 - smoothstep(0.0, 4.5, d + lump * 1.5)) * 0.55;
+    }
     float3 c = mix(float3(0.995, 0.998, 1.0), float3(0.63, 0.72, 0.86), clamp(shade, 0.0, 1.0));
     float g = hash(floor(q * 1.4));
     c += (g - 0.5) * 0.022;
@@ -76,7 +80,7 @@ fragment float4 driftF(DriftOut in [[stage_in]]) {
 
 struct Uniforms { var origin: SIMD2<Float>; var size: SIMD2<Float>; var scale: Float; var pad: Float = 0; var clear = SIMD4<Float>() }
 struct FlakeVertex { var pos: SIMD2<Float>; var r, alpha, soft: Float; var behind: Float = 0 }
-struct DriftVertex { var pos: SIMD2<Float>; var d, h, slope, u: Float }
+struct DriftVertex { var pos: SIMD2<Float>; var d, h, slope, u: Float; var drape: Float = 0 }
 
 final class Renderer {
     let device: MTLDevice
@@ -119,8 +123,9 @@ final class Renderer {
                 guard s.visible[i], h > 0.15 else { prev = nil; continue }
                 let slope = (height(max(0, i - 1)) - height(min(s.n - 1, i + 1))) / (2 * DX)
                 let x = i == 0 ? s.x : i == s.n - 1 ? s.x + s.width : s.x + (Float(i) + 0.5) * DX, base = s.top + s.corner(i) + 1, u = (Float(i) + 0.5) * DX
-                let t = DriftVertex(pos: [x, base - h - pad], d: -pad, h: h, slope: -slope, u: u)
-                let b = DriftVertex(pos: [x, base], d: h, h: h, slope: -slope, u: u)
+                let up: Float = s.draped ? -1 : 1, flag: Float = s.draped ? 1 : 0, rest = s.draped ? base - 1 : base
+                let t = DriftVertex(pos: [x, rest - up * (h + pad)], d: -pad, h: h, slope: -slope, u: u, drape: flag)
+                let b = DriftVertex(pos: [x, rest], d: h, h: h, slope: -slope, u: u, drape: flag)
                 if let (pt, pb) = prev { driftVerts.append(contentsOf: [pt, pb, t, t, pb, b]) }
                 prev = (t, b)
             }

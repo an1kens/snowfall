@@ -24,6 +24,8 @@ final class Surface {
     var loose: [Float]   // 1 just disturbed … 0 settled and bonded; loose snow slumps to a gentler slope
     var cap: [Float] = []
     var headroom: Float = 1000
+    /// No room above (the window touches the menu bar): snow hangs over the top edge as a thin lip instead.
+    var draped: Bool { kind == .window && headroom < 10 }
     // Motion, for shedding and shake detection
     var vx: Float = 0, vy: Float = 0, lastTime = 0.0
     var sign = (x: 0, y: 0), reversals: [Double] = []
@@ -52,7 +54,7 @@ final class Surface {
 
     /// Uneven limit on depth: this is what turns a flat layer into drifts.
     func rebuildCaps(depth: Float) {
-        let base: Float = min((kind == .floor ? 34 : kind == .dock ? 15 : 23) * depth, headroom)
+        let base: Float = draped ? 8.5 * min(depth, 1.3) : min((kind == .floor ? 34 : kind == .dock ? 15 : 23) * depth, headroom)
         let s = Float(id % 997)
         cap = (0..<n).map { i in
             let u = Float(i) * DX
@@ -177,7 +179,17 @@ final class Sim {
     private func setHeadroom(_ s: Surface) {
         // Drifts stop at the menu bar, so a window right below it gathers nothing.
         let room = max(0, s.top - screen.y - menuBar)
-        if room != s.headroom { s.headroom = room; s.rebuildCaps(depth: depth) }
+        guard room != s.headroom else { return }
+        let was = s.draped
+        s.headroom = room; s.rebuildCaps(depth: depth)
+        if s.draped, !was, s.volume > 0 {   // pushed up against the menu bar: only a lip's worth fits
+            for i in 0..<s.n where s.h[i] > s.cap[i] {
+                if i < s.visible.count, s.visible[i] {
+                    emit((s.h[i] - s.cap[i]) * DX, x: s.x + Float(i) * DX, y: s.top + 2, vx: 0, vy: 10, spread: 25, grain: 10, ignore: s.id)
+                }
+                s.h[i] = s.cap[i]
+            }
+        }
     }
 
     private func track(_ s: Surface, x: Float, top: Float, width: Float, t: Double) {
@@ -238,12 +250,13 @@ final class Sim {
             }
             let y = s.top - 1
             var v = [Bool](repeating: true, count: s.n)
-            if s.kind != .floor, s.top <= screen.y + menuBar || s.top >= screen.maxY { v = Array(repeating: false, count: s.n) }
+            if s.kind != .floor, s.top < screen.y + menuBar - 1 || s.top >= screen.maxY { v = Array(repeating: false, count: s.n) }
             func hide(_ x0: Float, _ x1: Float) {
                 let a = max(0, Int(((x0 - s.x) / DX).rounded(.down))), b = min(s.n - 1, Int(((x1 - s.x) / DX).rounded(.up)) - 1)
                 if a <= b { for i in a...b { v[i] = false } }
             }
-            for f in front where Float(f.rect.minY) <= y && Float(f.rect.maxY) > y {
+            let reach = s.draped ? s.top + 8 : y   // a lip hangs down, so a window just below its edge hides it too
+            for f in front where Float(f.rect.minY) <= reach && Float(f.rect.maxY) > y {
                 hide(Float(f.rect.minX), Float(f.rect.maxX))
             }
             if s.kind != .dock, let d = snap.dock, Float(d.minY) <= y, Float(d.maxY) + 12 > y {
@@ -268,7 +281,8 @@ final class Sim {
         for s in surfaces {
             let deepest = (s.h.max() ?? 0)
             if deepest < 0.3 { continue }
-            if min(c.y, p.y) - R > s.top || max(c.y, p.y) + R < s.top - deepest { continue }
+            let low = s.draped ? s.top + deepest : s.top, high = s.draped ? s.top : s.top - deepest
+            if min(c.y, p.y) - R > low || max(c.y, p.y) + R < high { continue }
             if max(c.x, p.x) + R < s.x || min(c.x, p.x) - R > s.x + s.width { continue }
             for k in 1...steps {
                 let f = Float(k) / Float(steps)
@@ -278,7 +292,7 @@ final class Sim {
     }
 
     private func plough(_ s: Surface, cx: Float, cy: Float, R: Float, vx: Float, vy: Float, speed: Float) {
-        if cy - R > s.top { return }
+        if !s.draped, cy - R > s.top { return }
         let a = max(0, Int((cx - R - s.x) / DX)), b = min(s.n - 1, Int((cx + R - s.x) / DX))
         if a > b { return }
         var removed: Float = 0
@@ -286,12 +300,25 @@ final class Sim {
             let ox = s.x + (Float(i) + 0.5) * DX - cx, q = R * R - ox * ox
             if q <= 0 { continue }
             let chord = q.squareRoot()
+            if s.draped {
+                if cy + chord <= s.top || cy - chord >= s.top + s.h[i] { continue }
+                let left = clampf(cy - chord - s.top, 0, s.h[i])
+                removed += s.h[i] - left; s.h[i] = left
+                continue
+            }
             if cy + chord <= s.top - s.h[i] || cy - chord >= s.top { continue }
             let left = clampf(s.top - (cy + chord), 0, s.h[i])
             removed += s.h[i] - left; s.h[i] = left
         }
         guard removed > 0 else { return }
         let vol = removed * DX
+        if s.draped {   // nothing holds a lip up from below: most of it crumbles off, a little smears along
+            let dir: Float = vx >= 0 ? 1 : -1
+            for i in max(0, a - 8)...min(s.n - 1, b + 8) { s.loose[i] = 1 }
+            mound(s, vol * 0.3, center: cx + dir * (R + 12), reach: 22, side: dir)
+            emit(vol * 0.7, x: cx, y: s.top + 4, vx: vx * 0.25, vy: 10 + max(0, vy * 0.2), spread: 25 + speed * 0.04, grain: 6, ignore: s.id)
+            return
+        }
         let flick = clampf((speed - 250) / 1300, 0.04, 0.9)   // slow pushes pile up; quick flicks throw powder
         emit(vol * flick, x: cx, y: min(cy, s.top - 2), vx: vx * 0.38, vy: min(0, vy * 0.38) - 25 - speed * 0.07,
              spread: 30 + speed * 0.09, grain: 4, ignore: 0)
@@ -356,8 +383,9 @@ final class Sim {
             for j in i...e { vol += s.h[j] * fraction * DX; tall = max(tall, s.h[j]); s.h[j] *= 1 - fraction }
             if s.visible[i], vol > 0 {
                 let x = s.x + (Float(i + e) / 2 + 0.5) * DX
-                emit(vol * 0.85, x: x, y: s.top - tall * rnd(0.1, 0.9), vx: s.vx * 0.3, vy: s.vy * 0.2 + 15, spread: 35, grain: 14, ignore: s.id)
-                emit(vol * 0.15, x: x, y: s.top - tall, vx: s.vx * 0.15, vy: -35, spread: 55, grain: 2.5, ignore: s.id)
+                let up: Float = s.draped ? -1 : 1
+                emit(vol * 0.85, x: x, y: s.top - up * tall * rnd(0.1, 0.9), vx: s.vx * 0.3, vy: s.vy * 0.2 + 15, spread: 35, grain: 14, ignore: s.id)
+                emit(vol * 0.15, x: x, y: s.top - up * tall, vx: s.vx * 0.15, vy: -35 * up, spread: 55, grain: 2.5, ignore: s.id)
             }
             i = e + 1
         }
@@ -406,9 +434,60 @@ final class Sim {
                 if s.visible[i] { emit(m * DX, x: s.x + (side < 0 ? -2 : s.width + 2), y: s.top, vx: side * 25, vy: 0, spread: 12, grain: 5, ignore: s.id) }
             }
         }
+        if s.draped { for i in 0..<n where s.h[i] > s.cap[i] + 2 { s.h[i] -= (s.h[i] - s.cap[i] - 2) * min(1, dt * 2) } }
         // Anything pushed well past its natural depth compacts slowly.
         for i in 0..<n where s.h[i] > s.cap[i] * 1.6 + 4 { s.h[i] -= (s.h[i] - s.cap[i] * 1.6 - 4) * min(1, dt * 0.4) }
         if melting > 0 { let k = exp(-dt * 3.5); for i in 0..<n { s.h[i] = s.h[i] * k < 0.2 ? 0 : s.h[i] * k } }
+    }
+
+    /// Wind lifts snow from exposed places, carries it downwind in hops and drops it where a crest gives shelter.
+    /// Repeated, that scours the windward side, heaps snow downwind and banks it against obstacles.
+    private func drift(_ s: Surface, dt: Float) {
+        let force = smooth(4, 62, abs(wind))
+        guard force > 0, !s.draped, s.n > 20, melting <= 0 else { return }
+        let dir = wind > 0 ? 1 : -1
+        func sheltered(_ i: Int) -> Bool {
+            var j = i - dir, d: Float = 1
+            while j >= 0, j < s.n, d <= 30 {
+                if s.h[j] - s.h[i] > d * DX * 0.27 { return true }
+                j -= dir; d += 1
+            }
+            return false
+        }
+        let want = Float(s.n) * force * 2.6 * dt
+        var count = Int(want); if rnd(0, 1) < want - Float(count) { count += 1 }
+        for _ in 0..<count {
+            let i = Int.random(in: 0..<s.n)
+            guard s.visible[i], s.h[i] > 1.5, !sheltered(i) else { continue }
+            let w = 3, a = max(0, i - w), b = min(s.n - 1, i + w)
+            var taken: Float = 0
+            for j in a...b where s.visible[j] {
+                let t = min(s.h[j] * 0.1, 0.16 * (1 - abs(Float(j - i)) / Float(w + 1))); s.h[j] -= t; taken += t * DX
+            }
+            // Some of it is lifted high enough to see as spindrift.
+            if rnd(0, 1) < 0.10 + 0.2 * force {
+                emit(taken, x: s.x + Float(i) * DX, y: s.top - s.h[i] - 2, vx: wind * 1.6, vy: -14 - 22 * force, spread: 10, grain: 1.6, ignore: 0)
+                continue
+            }
+            var at = i
+            for _ in 0..<5 {
+                var next = at + dir * Int.random(in: 5...14)
+                if next < 0 || next >= s.n { at = next; break }
+                if !s.visible[next] {   // banks up against whatever is in the way, such as the side of the Dock
+                    while next != at, !s.visible[next] { next -= dir }
+                    at = next; break
+                }
+                at = next
+                if sheltered(at) || rnd(0, 1) < 0.3 { break }
+            }
+            if at >= 0, at < s.n {
+                var total: Float = 0
+                for k in -w...w where at + k >= 0 && at + k < s.n { total += 1 - abs(Float(k)) / Float(w + 1) }
+                for k in -w...w where at + k >= 0 && at + k < s.n { s.h[at + k] += taken * (1 - abs(Float(k)) / Float(w + 1)) / total / DX }
+            } else {   // streams off the end
+                emit(taken, x: dir > 0 ? s.x + s.width + 1 : s.x - 1, y: s.top - 4, vx: wind * 1.3, vy: -6, spread: 8, grain: 2, ignore: s.id)
+            }
+        }
     }
 
     private func moveLoosenedSnow(_ s: Surface, dt: Float) {
@@ -440,7 +519,7 @@ final class Sim {
         melting = max(0, melting - dt)
         cursorV.x *= exp(-dt * 7); cursorV.y *= exp(-dt * 7)
 
-        for s in surfaces { moveLoosenedSnow(s, dt: dt); settle(s, dt: dt) }
+        for s in surfaces { moveLoosenedSnow(s, dt: dt); if snowing { drift(s, dt: dt) }; settle(s, dt: dt) }
 
         let cSpeed = abs(cursorV.x) + abs(cursorV.y)
         for i in flakes.indices {
@@ -461,7 +540,7 @@ final class Sim {
             f.x += f.vx * dt; f.y += f.vy * dt
             if f.x < screen.x - 140 { f.x += screen.w + 280 } else if f.x > screen.maxX + 140 { f.x -= screen.w + 280 }
             var gone = f.y - f.r > screen.maxY
-            if !gone, f.z < 0.8, f.vy > 0, let (s, c) = landing(x: f.x, y0: y0, y1: f.y, ignore: 0) {
+            if !gone, f.z < 0.8, f.vy > 0, let (s, c) = landing(x: f.x, y0: y0, y1: f.y, ignore: 0, lip: f.phase < 2.2) {
                 if melting <= 0 { deposit(s, at: c, volume: 4 + f.r * 2.4, spread: 4, force: false) }
                 gone = true
             }
@@ -489,13 +568,14 @@ final class Sim {
     }
 
     /// The highest visible snow line crossed while moving from y0 to y1 at x.
-    private func landing(x: Float, y0: Float, y1: Float, ignore: UInt32) -> (Surface, Int)? {
+    /// Lips catch only some flakes (`lip`), so a full-height window doesn't starve everything below it.
+    private func landing(x: Float, y0: Float, y1: Float, ignore: UInt32, lip: Bool = true) -> (Surface, Int)? {
         var best: (Surface, Int)? = nil, bestY = Float.infinity
         for s in surfaces {
-            if y1 < s.top - 90 || y0 > s.top + 2 || x < s.x || s.id == ignore { continue }
+            if y1 < s.top - 90 || y0 > s.top + 2 || x < s.x || s.id == ignore || (s.draped && !lip) { continue }
             let i = Int((x - s.x) / DX)
             if i >= s.n || !s.visible[i] { continue }
-            let y = s.top + s.corner(i) - s.h[i]
+            let y = s.top + s.corner(i) - (s.draped ? 0 : s.h[i])
             if y1 >= y, y0 <= s.top + 2, y < bestY { best = (s, i); bestY = y }
         }
         return best

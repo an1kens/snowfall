@@ -4,6 +4,7 @@ Snow for your Mac desktop that behaves like a real material. It falls behind the
 
 - **Plough it:** push the cursor slowly through a drift to bank it up, or flick to throw powder.
 - **Shake it off:** shake a window to start an avalanche. Gentle drags keep their snow; closing a window drops it.
+- **Watch the wind:** gusts scour drifts, pile snow up downwind and bank it against the Dock.
 - **Menu bar controls:** pause snowfall, melt, amount, wind and depth.
 
 Clicks pass straight through, and it needs no permissions: it reads where windows are, never what's in them. On battery it halves the snow and frame rate.
@@ -25,7 +26,7 @@ mkdir -p /tmp/snowfall && Snowfall.app/Contents/MacOS/Snowfall --selftest /tmp/s
 
 ## Good to know
 
-- Windows touching the menu bar have no room for snow on top.
+- Windows touching the menu bar have no room for snow on top, so a thin lip hangs over their top edge instead.
 - The Dock's shape comes from a private macOS function (`CoreDockGetRect`), so a future macOS update could break that part.
 
 ## Code
