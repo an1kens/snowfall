@@ -4,6 +4,7 @@ Snow for your Mac desktop that behaves like a real material. It falls behind the
 
 - **Plough it:** push the cursor slowly through a drift to bank it up, or flick to throw powder.
 - **Shake it off:** shake a window to start an avalanche. Gentle drags keep their snow; closing a window drops it.
+- **Let it age:** fresh snow is fluffy and flies up as powder. Over a few minutes it sinks and packs down, then breaks into slabs that snap, tumble and burst.
 - **Watch the wind:** gusts scour drifts, pile snow up downwind and bank it against the Dock.
 - **Menu bar controls:** pause snowfall, melt, amount, wind and depth.
 

@@ -6,7 +6,14 @@ struct Rect { var x: Float, y: Float, w: Float, h: Float
     var maxX: Float { x + w }; var maxY: Float { y + h } }
 
 struct Flake { var x, y, vx, vy, r, z, phase, sway: Float }          // z: 0 far … 1 near the viewer
-struct Powder { var x, y, vx, vy, vol, r, age: Float; var ignore: UInt32 }
+struct Powder { var x, y, vx, vy, vol, r, age: Float; var ignore: UInt32; var bright: Bool }
+
+/// A broken piece of settled snow. It falls as one lump, may snap in two, and bursts where it lands.
+struct Slab { var x, y, vx, vy, w, h, angle, spin, fuse, seed, age: Float; var ignore: UInt32
+    var vol: Float { w * h } }
+
+/// A breath of airborne powder. Purely visual: it carries no snow.
+struct Mist { var x, y, vx, vy, r, alpha, age, life, seed: Float }
 
 @inline(__always) func rnd(_ a: Float, _ b: Float) -> Float { Float.random(in: a...b) }
 @inline(__always) func clampf(_ v: Float, _ a: Float, _ b: Float) -> Float { min(max(v, a), b) }
@@ -22,6 +29,7 @@ final class Surface {
     var h: [Float]
     var visible: [Bool]
     var loose: [Float]   // 1 just disturbed … 0 settled and bonded; loose snow slumps to a gentler slope
+    var firm: [Float]    // 0 fresh and fluffy … 1 old and packed
     var cap: [Float] = []
     var headroom: Float = 1000
     /// No room above (the window touches the menu bar): snow hangs over the top edge as a thin lip instead.
@@ -29,7 +37,8 @@ final class Surface {
     // Motion, for shedding and shake detection
     var vx: Float = 0, vy: Float = 0, lastTime = 0.0
     var sign = (x: 0, y: 0), reversals: [Double] = []
-    var avalanche: (left: Float, right: Float)? = nil
+    /// How far the crack has run, and the pieces still to break off on each side (columns).
+    var avalanche: (left: Float, right: Float, doneL: Int, doneR: Int, nextL: Int, nextR: Int)? = nil
     var lastAvalanche = -10.0
     var missingSince: Double? = nil
 
@@ -37,12 +46,19 @@ final class Surface {
         self.id = id; self.kind = kind; self.x = x; self.top = top
         let n = max(1, Int(width / DX))
         h = Array(repeating: 0, count: n); visible = Array(repeating: true, count: n)
-        loose = Array(repeating: 0, count: n)
+        loose = Array(repeating: 0, count: n); firm = loose
     }
     var n: Int { h.count }
     var width: Float { Float(h.count) * DX }
     var cornerRadius: Float { switch kind { case .window: 16; case .dock: 22; case .floor: 0 } }
     var volume: Float { h.reduce(0, +) * DX }
+
+    /// Adds snow of a given firmness to a column, blending it with what's there.
+    @inline(__always) func add(_ i: Int, _ dh: Float, firm f: Float) {
+        let t = h[i] + dh
+        if t > 0.001 { firm[i] = (firm[i] * h[i] + f * dh) / t }
+        h[i] = t
+    }
 
     /// How far the edge has curved down at column i, for rounded corners.
     @inline(__always) func corner(_ i: Int) -> Float {
@@ -74,8 +90,10 @@ final class Sim {
     let menuBar: Float
     var flakes: [Flake] = []
     var powder: [Powder] = []
+    var slabs: [Slab] = []
+    var mist: [Mist] = []
     var surfaces: [Surface] = []
-    private var stash: [UInt32: [Float]] = [:]
+    private var stash: [UInt32: (h: [Float], firm: [Float])] = [:]
 
     // Settings
     var density: Float = 260 { didSet { if oldValue != density { matchFlakeCount() } } }  // flakes per million sq pt
@@ -143,7 +161,7 @@ final class Sim {
             } else {
                 let s = Surface(id: w.id, kind: .window, x: x, top: y, width: width)
                 s.lastTime = t
-                if let old = stash.removeValue(forKey: w.id), old.count == s.n { s.h = old }
+                if let old = stash.removeValue(forKey: w.id), old.h.count == s.n { s.h = old.h; s.firm = old.firm }
                 setHeadroom(s); s.rebuildCaps(depth: depth)
                 surfaces.append(s)
             }
@@ -169,7 +187,7 @@ final class Sim {
             if t - since < 0.2 { return false }
             if abs(t - lastSpaceChange) < 1.2 {
                 if stash.count > 80 { stash.removeAll() }
-                stash[s.id] = s.h
+                stash[s.id] = (s.h, s.firm)
             } else { releaseAll(s) }
             return true
         }
@@ -218,22 +236,23 @@ final class Sim {
         if s.reversals.count >= 3, t - s.lastAvalanche > 1 {
             s.lastAvalanche = t; s.reversals = []
             let crack = rnd(0.2, 0.8) * s.width
-            s.avalanche = (crack, crack)
+            let c = Int(crack / DX)
+            s.avalanche = (crack, crack, c, c, Int.random(in: 8...20), Int.random(in: 8...20))
         }
     }
 
     private func resize(_ s: Surface, x: Float, width: Float) {
         // Keep the snow still on screen while the edge grows or shrinks under it.
         let n = max(1, Int(width / DX)), shift = Int(((x - s.x) / DX).rounded())
-        var nh = [Float](repeating: 0, count: n)
+        var nh = [Float](repeating: 0, count: n), nf = nh
         for i in 0..<s.n where s.h[i] > 0 {
             let j = i - shift
-            if j >= 0, j < n { nh[j] = s.h[i] }
+            if j >= 0, j < n { nh[j] = s.h[i]; nf[j] = s.firm[i] }
             else if i < s.visible.count, s.visible[i] {
                 emit(s.h[i] * DX, x: s.x + Float(i) * DX, y: s.top, vx: 0, vy: 0, spread: 25, grain: 10, ignore: s.id)
             }
         }
-        s.h = nh; s.x = x
+        s.h = nh; s.firm = nf; s.x = x
         s.loose = Array(repeating: 0, count: n)
         s.visible = Array(repeating: true, count: n)
         s.rebuildCaps(depth: depth)
@@ -295,7 +314,7 @@ final class Sim {
         if !s.draped, cy - R > s.top { return }
         let a = max(0, Int((cx - R - s.x) / DX)), b = min(s.n - 1, Int((cx + R - s.x) / DX))
         if a > b { return }
-        var removed: Float = 0
+        var removed: Float = 0, age: Float = 0
         for i in a...b where s.visible[i] && s.h[i] > 0 {
             let ox = s.x + (Float(i) + 0.5) * DX - cx, q = R * R - ox * ox
             if q <= 0 { continue }
@@ -303,28 +322,42 @@ final class Sim {
             if s.draped {
                 if cy + chord <= s.top || cy - chord >= s.top + s.h[i] { continue }
                 let left = clampf(cy - chord - s.top, 0, s.h[i])
-                removed += s.h[i] - left; s.h[i] = left
+                removed += s.h[i] - left; age += (s.h[i] - left) * s.firm[i]; s.h[i] = left
                 continue
             }
             if cy + chord <= s.top - s.h[i] || cy - chord >= s.top { continue }
             let left = clampf(s.top - (cy + chord), 0, s.h[i])
-            removed += s.h[i] - left; s.h[i] = left
+            removed += s.h[i] - left; age += (s.h[i] - left) * s.firm[i]; s.h[i] = left
         }
         guard removed > 0 else { return }
-        let vol = removed * DX
+        let vol = removed * DX, firm = age / removed   // how packed the scooped-up snow was
         if s.draped {   // nothing holds a lip up from below: most of it crumbles off, a little smears along
             let dir: Float = vx >= 0 ? 1 : -1
             for i in max(0, a - 8)...min(s.n - 1, b + 8) { s.loose[i] = 1 }
-            mound(s, vol * 0.3, center: cx + dir * (R + 12), reach: 22, side: dir)
+            mound(s, vol * 0.3, center: cx + dir * (R + 12), reach: 22, side: dir, firm: firm * 0.6)
             emit(vol * 0.7, x: cx, y: s.top + 4, vx: vx * 0.25, vy: 10 + max(0, vy * 0.2), spread: 25 + speed * 0.04, grain: 6, ignore: s.id)
             return
         }
-        let flick = clampf((speed - 250) / 1300, 0.04, 0.9)   // slow pushes pile up; quick flicks throw powder
+        // Fluffy snow takes to the air easily; packed snow mostly doesn't.
+        let flick = clampf((speed - 250) / 1300 * (1.35 - 0.85 * firm), 0.04, 0.92)   // slow pushes pile up; quick flicks throw powder
         emit(vol * flick, x: cx, y: min(cy, s.top - 2), vx: vx * 0.38, vy: min(0, vy * 0.38) - 25 - speed * 0.07,
              spread: 30 + speed * 0.09, grain: 4, ignore: 0)
         // The rest is pushed into a broad mound ahead of the cursor, or to both sides when pressing down.
         // As the mound grows, more of it slips around the cursor or over the front of the edge.
-        let rest = vol * (1 - flick), sideways = abs(vx) > abs(vy) * 0.4
+        var rest = vol * (1 - flick)
+        let lumps = rest * 0.45 * smooth(0.35, 0.8, firm)   // packed snow comes away in lumps
+        if lumps > 0 {
+            let size: Float = 42, want = lumps / size   // whole lumps only, by chance, so totals balance
+            var count = Int(want); if rnd(0, 1) < want - Float(count) { count += 1 }
+            for _ in 0..<count {
+                let w = rnd(5.5, 10)
+                slabs.append(Slab(x: cx + rnd(-6, 6), y: min(cy, s.top - 8) - rnd(0, 5), vx: clampf(vx, -900, 900) * rnd(0.25, 0.5) + rnd(-25, 25),
+                                  vy: -rnd(50, 110) - min(speed, 900) * 0.08, w: w, h: size / w, angle: rnd(0, 3), spin: rnd(-9, 9),
+                                  fuse: 9, seed: rnd(0, 99), age: 0, ignore: 0))
+            }
+            rest -= lumps
+        }
+        let sideways = abs(vx) > abs(vy) * 0.4
         for i in max(0, a - 12)...min(s.n - 1, b + 12) { s.loose[i] = 1 }
         let sides: [Float] = sideways ? [vx > 0 ? 1 : -1] : [-1, 1]
         for side in sides {
@@ -332,15 +365,15 @@ final class Sim {
             let front = cx + side * (R + 12)
             let height = s.h[min(max(0, Int((front - s.x) / DX)), s.n - 1)]
             let full = smooth(14, 30, height)
-            mound(s, share * (1 - 0.85 * full), center: cx + side * (R + 16), reach: 26, side: side)
-            mound(s, share * 0.25 * full, center: cx - side * (R + 10), reach: 24, side: -side)
+            mound(s, share * (1 - 0.85 * full), center: cx + side * (R + 16), reach: 26, side: side, firm: firm * 0.6)
+            mound(s, share * 0.25 * full, center: cx - side * (R + 10), reach: 24, side: -side, firm: firm * 0.6)
             emit(share * 0.60 * full, x: front + rnd(-12, 12), y: s.top - height * rnd(0.4, 0.9), vx: side * min(speed, 300) * 0.3, vy: 5,
                  spread: 22, grain: 9, ignore: s.kind == .floor ? 0 : s.id)
         }
     }
 
     /// Lays snow down as a smooth, rounded hump. What falls past the end of the edge drops off it.
-    private func mound(_ s: Surface, _ volume: Float, center: Float, reach: Float, side: Float) {
+    private func mound(_ s: Surface, _ volume: Float, center: Float, reach: Float, side: Float, firm: Float) {
         guard volume > 0 else { return }
         let k = Int(reach / DX), mid = Int(((center - s.x) / DX).rounded(.down))
         var total: Float = 0
@@ -348,7 +381,7 @@ final class Sim {
         var lost: Float = 0
         for j in -k...k {
             let v = volume * (1 + cos(Float(j) / Float(k + 1) * .pi)) / total, i = mid + j
-            if i >= 0, i < s.n { s.h[i] += v / DX; s.loose[i] = 1 } else { lost += v }
+            if i >= 0, i < s.n { s.add(i, v / DX, firm: firm); s.loose[i] = 1 } else { lost += v }
         }
         if s.kind != .floor {
             emit(lost, x: side > 0 ? s.x + s.width + 2 : s.x - 2, y: s.top - 2, vx: side * 45, vy: -8, spread: 18, grain: 6, ignore: s.id)
@@ -360,6 +393,13 @@ final class Sim {
     /// Turns a volume of resting snow into flying grains. Small amounts are emitted by chance, so totals balance.
     func emit(_ volume: Float, x: Float, y: Float, vx: Float, vy: Float, spread: Float, grain: Float, ignore: UInt32) {
         guard volume > 0, powder.count < powderLimit else { return }
+        if grain <= 5, mist.count < 360, rnd(0, 1) < volume / 28 {   // fine snow hangs in the air as a haze
+            for _ in 0..<min(4, 1 + Int(volume / 60)) {
+                mist.append(Mist(x: x + rnd(-6, 6), y: y + rnd(-6, 3), vx: vx * rnd(0.3, 0.8) + rnd(-spread, spread) * 0.5,
+                                 vy: vy * rnd(0.3, 0.8) + rnd(-spread, spread * 0.3) * 0.5, r: rnd(8, 17), alpha: rnd(0.08, 0.17),
+                                 age: 0, life: rnd(0.8, 2.1), seed: rnd(0, 99)))
+            }
+        }
         let want = volume / grain
         var count = Int(want); if rnd(0, 1) < want - Float(count) { count += 1 }
         let n = min(count, 60)
@@ -370,22 +410,35 @@ final class Sim {
             let v = vol * rnd(0.6, 1.4)
             powder.append(Powder(x: x + rnd(-3, 3), y: y + rnd(-3, 1), vx: vx * k + rnd(-spread, spread),
                                  vy: vy * k + rnd(-spread, spread * 0.4), vol: v,
-                                 r: clampf((v / .pi).squareRoot() * rnd(0.8, 1.15), 0.7, 5), age: 0, ignore: ignore))
+                                 r: clampf((v / .pi).squareRoot() * rnd(0.8, 1.15), 0.7, 5), age: 0, ignore: ignore,
+                                 bright: grain > 5 || rnd(0, 1) < 0.22))
         }
     }
 
-    private func shed(_ s: Surface, _ a: Int, _ b: Int, fraction: Float) {
+    /// Breaks snow off an edge. Packed snow comes away as slabs; fresh snow just pours.
+    private func shed(_ s: Surface, _ a: Int, _ b: Int, fraction: Float, whole: Bool = false) {
         var i = max(0, a)
-        let end = min(b, s.n - 1)
+        let end = min(b, s.n - 1), up: Float = s.draped ? -1 : 1
         while i <= end {
-            let e = min(i + 3, end)
+            let slabby = smooth(0.12, 0.5, s.firm[i]) * 0.8
+            let e = whole ? end : min(i + (slabby > 0.1 ? Int.random(in: 7...20) : 4) - 1, end)
             var vol: Float = 0, tall: Float = 0
             for j in i...e { vol += s.h[j] * fraction * DX; tall = max(tall, s.h[j]); s.h[j] *= 1 - fraction }
-            if s.visible[i], vol > 0 {
-                let x = s.x + (Float(i + e) / 2 + 0.5) * DX
-                let up: Float = s.draped ? -1 : 1
-                emit(vol * 0.85, x: x, y: s.top - up * tall * rnd(0.1, 0.9), vx: s.vx * 0.3, vy: s.vy * 0.2 + 15, spread: 35, grain: 14, ignore: s.id)
-                emit(vol * 0.15, x: x, y: s.top - up * tall, vx: s.vx * 0.15, vy: -35 * up, spread: 55, grain: 2.5, ignore: s.id)
+            if s.visible[(i + e) / 2], vol > 0 {
+                let x = s.x + (Float(i + e) / 2 + 0.5) * DX, w = Float(e - i + 1) * DX * 0.94
+                let solid = vol * slabby, thick = solid / w
+                if thick > 2.2, w > 5, slabs.count < 260 {
+                    slabs.append(Slab(x: x, y: s.top - up * thick / 2, vx: s.vx * 0.3 + rnd(-14, 14), vy: s.vy * 0.2 + rnd(5, 30), w: w, h: thick,
+                                      angle: rnd(-0.05, 0.05), spin: rnd(-1, 1) * 60 / (w + 8), fuse: rnd(0.10, 0.5), seed: rnd(0, 99), age: 0, ignore: s.id))
+                    vol -= solid
+                }
+                // The remainder goes as grains and dust, spread along the break.
+                let parts = max(1, (e - i + 1) / 4)
+                for q in 0..<parts {
+                    let px = s.x + (Float(i) + (Float(q) + 0.5) * Float(e - i + 1) / Float(parts)) * DX, v = vol / Float(parts)
+                    emit(v * 0.82, x: px, y: s.top - up * tall * rnd(0.1, 0.9), vx: s.vx * 0.3, vy: s.vy * 0.2 + 15, spread: 35, grain: 14, ignore: s.id)
+                    emit(v * 0.18, x: px, y: s.top - up * tall, vx: s.vx * 0.15, vy: -35 * up, spread: 55, grain: 2.5, ignore: s.id)
+                }
             }
             i = e + 1
         }
@@ -395,7 +448,7 @@ final class Sim {
 
     // MARK: Resting snow
 
-    private func deposit(_ s: Surface, at i: Int, volume: Float, spread: Int, force: Bool) {
+    private func deposit(_ s: Surface, at i: Int, volume: Float, spread: Int, force: Bool, firm: Float = 0) {
         let cap = max(s.cap[i], 0.01), fill = s.h[i] / (force ? cap * 1.5 + 3 : cap)
         let v = volume * max(0, 1 - fill)
         if v <= 0 { return }
@@ -403,22 +456,27 @@ final class Sim {
         for k in -spread...spread { total += 1 - abs(Float(k)) / Float(spread + 1) }
         for k in -spread...spread {
             let j = i + k
-            if j >= 0, j < s.n { s.h[j] += v * (1 - abs(Float(k)) / Float(spread + 1)) / total / DX }
+            if j >= 0, j < s.n { s.add(j, v * (1 - abs(Float(k)) / Float(spread + 1)) / total / DX, firm: firm) }
         }
     }
 
     private func settle(_ s: Surface, dt: Float) {
         let n = s.n
         guard n > 2 else { return }
-        // Bonded snow holds about 42 degrees; freshly disturbed snow flows until it's nearer 27.
+        if snowing {   // it sinks a little as it packs down, then holds together better
+            let k = dt / 130
+            for i in 0..<n where s.h[i] > 0 { let d = (1 - s.firm[i]) * k; s.firm[i] += d; s.h[i] *= 1 - 0.22 * d }
+        }
+        // Fresh snow holds about 42 degrees and packed snow 50; freshly disturbed snow flows until it's nearer 27.
         for pass in 0..<10 {
             let forward = (frame + pass) % 2 == 0
             for q in 0..<(n - 1) {
                 let i = forward ? q : n - 2 - q
                 let d = s.h[i + 1] - s.h[i]
-                let steep = (0.9 - 0.4 * max(s.loose[i], s.loose[i + 1])) * DX
-                if d > steep { let m = (d - steep) * 0.4; s.h[i + 1] -= m; s.h[i] += m }
-                else if d < -steep { let m = (-d - steep) * 0.4; s.h[i] -= m; s.h[i + 1] += m }
+                if abs(d) < 0.5 * DX { continue }
+                let steep = (0.9 + 0.3 * min(s.firm[i], s.firm[i + 1]) - 0.4 * max(s.loose[i], s.loose[i + 1])) * DX
+                if d > steep { let m = (d - steep) * 0.4; s.h[i + 1] -= m; s.add(i, m, firm: s.firm[i + 1]) }
+                else if d < -steep { let m = (-d - steep) * 0.4; s.h[i] -= m; s.add(i + 1, m, firm: s.firm[i]) }
             }
         }
         let calm = exp(-dt * 0.9)
@@ -458,7 +516,7 @@ final class Sim {
         var count = Int(want); if rnd(0, 1) < want - Float(count) { count += 1 }
         for _ in 0..<count {
             let i = Int.random(in: 0..<s.n)
-            guard s.visible[i], s.h[i] > 1.5, !sheltered(i) else { continue }
+            guard s.visible[i], s.h[i] > 1.5, rnd(0, 1) > s.firm[i] * 0.8, !sheltered(i) else { continue }   // a packed crust resists
             let w = 3, a = max(0, i - w), b = min(s.n - 1, i + w)
             var taken: Float = 0
             for j in a...b where s.visible[j] {
@@ -483,7 +541,7 @@ final class Sim {
             if at >= 0, at < s.n {
                 var total: Float = 0
                 for k in -w...w where at + k >= 0 && at + k < s.n { total += 1 - abs(Float(k)) / Float(w + 1) }
-                for k in -w...w where at + k >= 0 && at + k < s.n { s.h[at + k] += taken * (1 - abs(Float(k)) / Float(w + 1)) / total / DX }
+                for k in -w...w where at + k >= 0 && at + k < s.n { s.add(at + k, taken * (1 - abs(Float(k)) / Float(w + 1)) / total / DX, firm: 0.1) }
             } else {   // streams off the end
                 emit(taken, x: dir > 0 ? s.x + s.width + 1 : s.x - 1, y: s.top - 4, vx: wind * 1.3, vy: -6, spread: 8, grain: 2, ignore: s.id)
             }
@@ -493,11 +551,16 @@ final class Sim {
     private func moveLoosenedSnow(_ s: Surface, dt: Float) {
         if var a = s.avalanche {   // a crack opens and runs outward along the edge
             let run: Float = 1300 * dt
-            let l0 = Int(a.left / DX), r0 = Int(a.right / DX)
             a.left -= run; a.right += run
-            shed(s, Int(max(0, a.left) / DX), l0, fraction: 0.93)
-            shed(s, r0 + 1, Int(a.right / DX), fraction: 0.93)
-            s.avalanche = a.left <= 0 && a.right >= s.width ? nil : a
+            while a.doneL > 0, a.left <= 0 || Int(a.left / DX) <= a.doneL - a.nextL {
+                shed(s, a.doneL - a.nextL, a.doneL - 1, fraction: 0.93, whole: true)
+                a.doneL -= a.nextL; a.nextL = Int.random(in: 8...20)
+            }
+            while a.doneR < s.n, a.right >= s.width || Int(a.right / DX) >= a.doneR + a.nextR {
+                shed(s, a.doneR, a.doneR + a.nextR - 1, fraction: 0.93, whole: true)
+                a.doneR += a.nextR; a.nextR = Int.random(in: 8...20)
+            }
+            s.avalanche = a.doneL <= 0 && a.doneR >= s.n ? nil : a
         }
         // No new positions lately: the window has stopped.
         if time - s.lastTime > 0.15 { s.vx *= 0.8; s.vy *= 0.8 }
@@ -550,6 +613,9 @@ final class Sim {
         }
         if !snowing { flakes.removeAll { $0.y == .infinity } }
 
+        stepSlabs(dt)
+        stepMist(dt)
+
         var j = 0
         while j < powder.count {
             var p = powder[j]
@@ -560,11 +626,70 @@ final class Sim {
             p.x += p.vx * dt; p.y += p.vy * dt; p.age += dt
             var gone = p.y > screen.maxY + 10 || p.age > 14 || p.x < screen.x - 60 || p.x > screen.maxX + 60
             if !gone, p.vy > 0, let (s, c) = landing(x: p.x, y0: y0, y1: p.y, ignore: p.ignore) {
-                if melting <= 0 { deposit(s, at: c, volume: p.vol, spread: 2 + Int(p.r), force: true) }
+                if melting <= 0 { deposit(s, at: c, volume: p.vol, spread: 2 + Int(p.r), force: true, firm: 0.15) }
                 gone = true
             }
             if gone { powder[j] = powder[powder.count - 1]; powder.removeLast() } else { powder[j] = p; j += 1 }
         }
+    }
+
+    private func stepSlabs(_ dt: Float) {
+        var j = 0
+        while j < slabs.count {
+            var b = slabs[j]
+            b.vy += (760 - 0.7 * b.vy) * dt; b.vx += (wind * 0.2 - b.vx) * min(1, 0.6 * dt)
+            b.angle += b.spin * dt; b.age += dt; b.fuse -= dt
+            let reach = (abs(sin(b.angle)) * b.w + abs(cos(b.angle)) * b.h) / 2 * 0.7, y0 = b.y + reach
+            b.x += b.vx * dt; b.y += b.vy * dt
+            var gone = b.y > screen.maxY + 80 || b.x < screen.x - 80 || b.x > screen.maxX + 80 || b.age > 10
+            if !gone, b.vy > 0, let (s, c) = landing(x: b.x, y0: y0, y1: b.y + reach, ignore: b.ignore) {
+                burst(b, s, c); gone = true
+            }
+            if !gone, b.fuse <= 0 {
+                b.fuse = 9
+                if b.w > 15 {   // snaps across, and the halves tumble apart
+                    let cut = rnd(0.35, 0.65), ux = cos(b.angle), uy = sin(b.angle), dust = b.vol * 0.06
+                    var l = b, r = b
+                    l.w = b.w * cut; r.w = b.w * (1 - cut); l.h *= 0.94; r.h *= 0.94
+                    l.x -= ux * r.w / 2; l.y -= uy * r.w / 2; r.x += ux * l.w / 2; r.y += uy * l.w / 2
+                    l.vx -= rnd(8, 35); r.vx += rnd(8, 35); l.vy += rnd(-25, 25); r.vy += rnd(-25, 25)
+                    l.spin -= rnd(0.8, 4); r.spin += rnd(0.8, 4); r.seed += 31
+                    l.fuse = l.w > 15 ? rnd(0.12, 0.5) : 9; r.fuse = r.w > 15 ? rnd(0.12, 0.5) : 9
+                    emit(dust, x: b.x, y: b.y, vx: b.vx, vy: b.vy * 0.7, spread: 30, grain: 3, ignore: b.ignore)
+                    slabs.append(r); b = l
+                }
+            }
+            if gone { slabs[j] = slabs[slabs.count - 1]; slabs.removeLast() } else { slabs[j] = b; j += 1 }
+        }
+    }
+
+    /// A slab hits something: part stays as a heap, the rest splashes up as lumps and dust.
+    private func burst(_ b: Slab, _ s: Surface, _ c: Int) {
+        if melting > 0 { return }
+        let hit = clampf(b.vy / 700, 0.15, 1), stay: Float = s.draped ? 0.1 : 0.72 - 0.25 * hit
+        let y = s.draped ? s.top + s.h[c] + 2 : s.top - s.h[c] - 2, next = s.draped ? s.id : 0
+        mound(s, b.vol * stay, center: b.x, reach: max(12, b.w * 0.7), side: b.vx >= 0 ? 1 : -1, firm: 0.45)
+        let fly = b.vol * (1 - stay)
+        for side: Float in [-1, 1] {
+            emit(fly * 0.36, x: b.x + side * b.w * 0.2, y: y, vx: b.vx * 0.3 + side * 55 * hit, vy: -95 * hit, spread: 40 * hit + 8, grain: 7, ignore: next)
+            emit(fly * 0.14, x: b.x + side * b.w * 0.3, y: y, vx: b.vx * 0.2 + side * 75 * hit, vy: -60 * hit, spread: 45 * hit + 8, grain: 2.5, ignore: next)
+        }
+        if mist.count < 360, b.vol > 60 {
+            for side: Float in [-1, 1] {
+                mist.append(Mist(x: b.x + side * b.w * 0.25, y: y, vx: side * rnd(20, 60) * hit, vy: -rnd(10, 35) * hit, r: rnd(10, 17),
+                                 alpha: rnd(0.10, 0.2), age: 0, life: rnd(0.9, 1.9), seed: rnd(0, 99)))
+            }
+        }
+    }
+
+    private func stepMist(_ dt: Float) {
+        for i in mist.indices {
+            let k = min(1, dt * 2.6)
+            mist[i].vx += (wind * 0.9 - mist[i].vx) * k; mist[i].vy += (16 - mist[i].vy) * k
+            mist[i].x += mist[i].vx * dt; mist[i].y += mist[i].vy * dt
+            mist[i].r += (13 - 4 * mist[i].age) * dt; mist[i].age += dt
+        }
+        mist.removeAll { $0.age >= $0.life }
     }
 
     /// The highest visible snow line crossed while moving from y0 to y1 at x.

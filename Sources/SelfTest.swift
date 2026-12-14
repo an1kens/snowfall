@@ -18,7 +18,7 @@ enum SelfTest {
             let s = sim.surfaces.first { $0.id == 7 }!
             for i in 0..<s.n { s.h[i] = s.cap[i] * 0.95 }
             for _ in 0..<60 { tick() }
-            func total() -> Float { sim.surfaces.reduce(0) { $0 + $1.volume } + sim.powder.reduce(0) { $0 + $1.vol } }
+            func total() -> Float { sim.surfaces.reduce(0) { $0 + $1.volume } + sim.powder.reduce(0) { $0 + $1.vol } + sim.slabs.reduce(0) { $0 + $1.vol } }
             let start = total()
             var x: Float = 130, peak: Float = 0, slope: Float = 0, f = 0
             sim.moveCursor(to: (x, 112), dt: 1)
@@ -37,6 +37,45 @@ enum SelfTest {
             out.append((speed, peak, slope, rest, kept))
         }
         return out
+    }
+
+    /// The same handling applied to fresh and to packed snow.
+    static func ageing(_ dir: String, _ renderer: Renderer, _ check: (String, Bool, String) -> Void) {
+        var grains: [Int] = []
+        for (name, firm) in [("fresh", Float(0)), ("packed", 0.9)] {
+            let sim = Sim(screen: Rect(x: 0, y: 0, w: 700, h: 420), menuBar: 0)
+            sim.density = 0; sim.windBase = 4
+            var now = 50.0, serial = 0
+            let win = WinInfo(id: 7, rect: CGRect(x: 60, y: 110, width: 580, height: 130), collects: true)
+            func tick(_ n: Int) { for _ in 0..<n {
+                now += 1.0 / 60; serial += 1
+                sim.sync(DesktopSnapshot(windows: [win], dock: nil, time: now, serial: serial)); sim.step(dt: 1.0 / 60, now: now)
+            } }
+            tick(1)
+            let s = sim.surfaces.first { $0.id == 7 }!
+            for i in 0..<s.n { s.h[i] = s.cap[i] * 0.95; s.firm[i] = firm }
+            func total() -> Float { sim.surfaces.reduce(0) { $0 + $1.volume } + sim.powder.reduce(0) { $0 + $1.vol } + sim.slabs.reduce(0) { $0 + $1.vol } }
+            func shot(_ n: String) { if let i = renderer.image(sim, scale: 3) { savePNG(i, dir + "/age-\(name)-\(n).png") } }
+            tick(30); shot("a")
+            sim.moveCursor(to: (120, 102), dt: 1)
+            for k in 1...12 { sim.moveCursor(to: (120 + Float(k) * 14, 102), dt: 1.0 / 60); tick(1) }
+            grains.append(sim.powder.count)
+            tick(5); shot("b"); tick(400)
+            sim.depth = 6   // room to land, so piles aren't squashed and the totals can be compared
+            let before = total()
+            s.avalanche = (350, 350, 145, 145, 12, 15)
+            tick(16); let most = sim.slabs.count; shot("c")
+            tick(26); shot("d")
+            check("\(name): avalanche \(firm > 0.5 ? "breaks into slabs" : "pours as powder")", firm > 0.5 ? most > 8 : most == 0, "\(most) slabs")
+            tick(120); shot("e"); tick(480)
+            check("\(name): everything lands and no snow is lost", sim.slabs.isEmpty && sim.powder.count < 20 && total() > before * 0.94 && total() < before * 1.02, "\(before) -> \(total())")
+            if firm == 0 {
+                let d = s.volume, f0 = s.firm.reduce(0, +) / Float(s.n); tick(60 * 90)
+                let f1 = s.firm.reduce(0, +) / Float(s.n)
+                check("snow packs down with age", f1 > f0 + 0.2 && s.volume < d, "firmness \(f0) -> \(f1)")
+            }
+        }
+        check("fresh snow flies more than packed snow", grains[0] > grains[1] * 3 / 2, "\(grains)")
     }
 
     /// A full-size window over everything, then drifts in wind.
@@ -80,6 +119,7 @@ enum SelfTest {
             check("pushed at \(Int(h.speed)) pt/s, the heap stays low and rounded", h.peak < 36 && h.slope < 1.2 && h.rest < 1 && h.kept > 0.9,
                   String(format: "peak %.0f pt, steepest %.0f°, %.0f° after letting go, snow kept %.0f%%", h.peak, atan(h.slope) * 180 / .pi, atan(h.rest) * 180 / .pi, h.kept * 100))
         }
+        ageing(dir, renderer, check)
         windAndLips(dir, renderer, check)
         let sim = Sim(screen: Rect(x: 0, y: 0, w: 1470, h: 956), menuBar: 33)
         sim.density = 520
